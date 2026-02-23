@@ -1,0 +1,12 @@
+{
+    "Plugins": [
+        {
+            "Type": "python",
+            "Name": "BillboardPlugin",
+            "Root": ".",
+            "Info": {
+                "UsdviewPlugin": "billboardPlugin.BillboardPlugin"
+            }
+        }
+    ]
+}

@@ -1,0 +1,320 @@
+"""billboardPlugin.py
+
+usdview plugin – Option A: Session Layer + USD Mesh quads
+
+For every prim that carries  billboard:*  custom attributes the plugin:
+  1. Renders the text into a PNG (Pillow) saved to a temp directory.
+  2. On the session layer, creates a UsdGeom.Mesh quad (_bb_quad) and a
+     UsdShade.Material (_bb_mat) as children of that prim.
+  3. Every ~33 ms updates the quad's xformOp:orient so it faces the camera.
+
+Usage
+-----
+    export PXR_PLUGINPATH_NAME=/path/to/usdview_billboard
+    usdview scene.usda
+"""
+
+import os
+import tempfile
+
+print("[BillboardPlugin] module imported")
+
+try:
+    from PySide6 import QtCore
+except ImportError:
+    from PySide2 import QtCore
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+    print("[BillboardPlugin] Pillow not found – quads will use a flat colour.")
+
+from pxr import Usd, UsdGeom, UsdShade, Sdf, Gf
+from pxr.Usdviewq.plugin import PluginContainer
+
+
+# Scene units per pixel when sizing the quad.
+# Tune this to match your scene scale (default assumes millimetre units).
+PIXELS_PER_UNIT = 4.0
+
+
+# ── text → PNG ────────────────────────────────────────────────────────────────
+
+def _attr(prim, name, default):
+    a = prim.GetAttribute(name)
+    return a.Get() if (a and a.HasValue()) else default
+
+
+def _renderTextToPng(prim, outPath):
+    """Render billboard:* attributes to a PNG.  Returns (pixW, pixH)."""
+    text      = _attr(prim, "billboard:text",              "")
+    fontName  = _attr(prim, "billboard:fontName",          "Arial")
+    fontSize  = int(_attr(prim, "billboard:fontSize",      16))
+    textColor = _attr(prim, "billboard:textColor",         (1.0, 1.0, 1.0))
+    showBg    = _attr(prim, "billboard:showBackground",    True)
+    bgColor   = _attr(prim, "billboard:backgroundColor",   (0.0, 0.0, 0.0))
+    pad       = int(_attr(prim, "billboard:backgroundPadding", 4))
+    showFrame = _attr(prim, "billboard:showFrame",         False)
+    frmColor  = _attr(prim, "billboard:frameColor",        (1.0, 1.0, 1.0))
+    frmWidth  = int(_attr(prim, "billboard:frameWidth",    1))
+
+    def rgba(c, a=255):
+        return tuple(int(v * 255) for v in c) + (a,)
+
+    # Font – try requested name, then common Linux fallbacks
+    font = None
+    for candidate in (
+        fontName,
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ):
+        try:
+            font = ImageFont.truetype(candidate, fontSize)
+            break
+        except (IOError, OSError):
+            pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    # Measure text to size the canvas
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    bbox  = probe.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    w,  h  = tw + pad * 2, th + pad * 2
+
+    img  = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    if showBg:
+        draw.rectangle([0, 0, w - 1, h - 1], fill=rgba(bgColor))
+    if showFrame:
+        draw.rectangle([0, 0, w - 1, h - 1], outline=rgba(frmColor), width=frmWidth)
+
+    draw.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=rgba(textColor))
+    img.save(outPath)
+    return w, h
+
+
+# ── quad builder ──────────────────────────────────────────────────────────────
+
+def _buildQuad(stage, parentPrim, texPath, pixW, pixH):
+    """Create _bb_quad mesh + _bb_mat material under parentPrim on the
+    current edit target (call inside a Usd.EditContext targeting the session
+    layer).
+
+    The quad lies in the local XY plane (normal = +Z), centred at the origin,
+    sized to the texture pixel dimensions scaled by PIXELS_PER_UNIT.
+
+    Returns the UsdGeom.Mesh.
+    """
+    hw = (pixW / PIXELS_PER_UNIT) * 0.5
+    hh = (pixH / PIXELS_PER_UNIT) * 0.5
+
+    # ── mesh ──────────────────────────────────────────────────────────────────
+    mesh = UsdGeom.Mesh.Define(
+        stage, parentPrim.GetPath().AppendChild("_bb_quad"))
+
+    mesh.CreatePointsAttr([
+        Gf.Vec3f(-hw, -hh, 0.0),
+        Gf.Vec3f( hw, -hh, 0.0),
+        Gf.Vec3f( hw,  hh, 0.0),
+        Gf.Vec3f(-hw,  hh, 0.0),
+    ])
+    mesh.CreateFaceVertexCountsAttr([4])
+    mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    mesh.CreateNormalsAttr([Gf.Vec3f(0.0, 0.0, 1.0)] * 4)
+    mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    mesh.CreateDoubleSidedAttr(True)
+
+    # UV primvar
+    stVar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+        "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    stVar.Set([
+        Gf.Vec2f(0.0, 0.0), Gf.Vec2f(1.0, 0.0),
+        Gf.Vec2f(1.0, 1.0), Gf.Vec2f(0.0, 1.0),
+    ])
+
+    # Orient xform op – updated each frame to face the camera
+    orientOp = mesh.AddOrientOp()
+    orientOp.Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+    mesh.SetXformOpOrder([orientOp])
+
+    # ── material ──────────────────────────────────────────────────────────────
+    matRoot = parentPrim.GetPath().AppendChild("_bb_mat")
+    mat     = UsdShade.Material.Define(stage, matRoot)
+
+    # UsdPreviewSurface
+    pvSurf = UsdShade.Shader.Define(stage, matRoot.AppendChild("PreviewSurface"))
+    pvSurf.CreateIdAttr("UsdPreviewSurface")
+    pvSurf.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(1.0)
+    pvSurf.CreateInput("metallic",  Sdf.ValueTypeNames.Float).Set(0.0)
+    # opacity driven by texture alpha so the PNG background can be transparent
+    pvSurf.CreateInput("opacityThreshold", Sdf.ValueTypeNames.Float).Set(0.01)
+    mat.CreateSurfaceOutput().ConnectToSource(pvSurf.ConnectableAPI(), "surface")
+
+    # UsdUVTexture
+    texSh = UsdShade.Shader.Define(stage, matRoot.AppendChild("DiffuseTex"))
+    texSh.CreateIdAttr("UsdUVTexture")
+    texSh.CreateInput("file",             Sdf.ValueTypeNames.Asset).Set(texPath)
+    texSh.CreateInput("wrapS",            Sdf.ValueTypeNames.Token).Set("clamp")
+    texSh.CreateInput("wrapT",            Sdf.ValueTypeNames.Token).Set("clamp")
+    texSh.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("sRGB")
+    texSh.CreateOutput("rgb", Sdf.ValueTypeNames.Color3f)
+    texSh.CreateOutput("a",   Sdf.ValueTypeNames.Float)
+
+    pvSurf.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+        texSh.ConnectableAPI(), "rgb")
+    pvSurf.CreateInput("opacity", Sdf.ValueTypeNames.Float).ConnectToSource(
+        texSh.ConnectableAPI(), "a")
+
+    # UsdPrimvarReader_float2 for st
+    stSh = UsdShade.Shader.Define(stage, matRoot.AppendChild("TexCoordReader"))
+    stSh.CreateIdAttr("UsdPrimvarReader_float2")
+    stSh.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
+    stSh.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+    texSh.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+        stSh.ConnectableAPI(), "result")
+
+    UsdShade.MaterialBindingAPI(mesh).Bind(mat)
+    return mesh
+
+
+# ── camera-facing orientation ─────────────────────────────────────────────────
+
+def _cameraFacingQuat(billboardWorldPos, cameraWorldPos, worldUp):
+    """Return a Gf.Quatf rotating a +Z-normal quad to face the camera.
+
+    Keeps the billboard upright by aligning its local Y axis to worldUp.
+
+    USD uses the row-vector convention (v' = v * M), so in the rotation
+    matrix each row is where the corresponding local axis maps to in world
+    space:
+        row 0  (local +X)  →  right
+        row 1  (local +Y)  →  up
+        row 2  (local +Z)  →  toCamera  (the outward normal)
+    """
+    toCamera = Gf.Vec3d(cameraWorldPos) - Gf.Vec3d(billboardWorldPos)
+    if toCamera.GetLength() < 1e-6:
+        return Gf.Quatf(1.0, 0.0, 0.0, 0.0)
+    toCamera = toCamera.GetNormalized()
+
+    up = Gf.Vec3d(worldUp)
+    # Guard against toCamera being parallel to worldUp
+    if abs(Gf.Dot(toCamera, up)) > 0.999:
+        up = Gf.Vec3d(0.0, 1.0, 0.0) if up[2] > 0.5 else Gf.Vec3d(0.0, 0.0, 1.0)
+
+    right = Gf.Cross(toCamera, up).GetNormalized()
+    up    = Gf.Cross(right, toCamera).GetNormalized()   # reorthogonalise
+
+    m = Gf.Matrix4d(1.0)
+    m.SetRow(0, Gf.Vec4d(right[0],    right[1],    right[2],    0.0))
+    m.SetRow(1, Gf.Vec4d(up[0],       up[1],       up[2],       0.0))
+    m.SetRow(2, Gf.Vec4d(toCamera[0], toCamera[1], toCamera[2], 0.0))
+
+    dq   = m.ExtractRotation().GetQuat()    # Gf.Quaternion (double)
+    imag = dq.GetImaginary()                # Gf.Vec3d
+    return Gf.Quatf(
+        float(dq.GetReal()),
+        Gf.Vec3f(float(imag[0]), float(imag[1]), float(imag[2])),
+    )
+
+
+# ── plugin ────────────────────────────────────────────────────────────────────
+
+class BillboardPlugin(PluginContainer):
+    """usdviewq plugin entry point declared in plugInfo.json."""
+
+    REFRESH_MS = 33     # orient update interval (~30 fps)
+
+    def registerPlugins(self, plugRegistry, usdviewApi):
+        self._api    = usdviewApi
+        self._tmpDir = tempfile.mkdtemp(prefix="usd_billboard_")
+        self._quads  = {}       # SdfPath → UsdGeom.Mesh
+        self._timer  = None
+
+    def configureView(self, plugRegistry, plugUIBuilder):
+        # Connect to stage-replaced signal (signal name differs across versions)
+        for sigName in ("signalStageReplaced", "signalStageOpenedForResync"):
+            sig = getattr(self._api.dataModel, sigName, None)
+            if sig is not None:
+                sig.connect(self._onStageReplaced)
+                break
+
+        if self._api.stage:
+            self._onStageReplaced()
+
+    # ── stage events ──────────────────────────────────────────────────────────
+
+    def _onStageReplaced(self):
+        self._quads.clear()
+        stage = self._api.stage
+        if not stage:
+            return
+
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            for prim in stage.Traverse():
+                if prim.HasAttribute("billboard:text"):
+                    self._createBillboard(stage, prim)
+
+        print(f"[BillboardPlugin] {len(self._quads)} billboard(s) created.")
+
+        if self._timer is None:
+            self._timer = QtCore.QTimer()
+            self._timer.setInterval(self.REFRESH_MS)
+            self._timer.timeout.connect(self._updateOrients)
+        self._timer.start()
+
+    # ── quad creation ─────────────────────────────────────────────────────────
+
+    def _createBillboard(self, stage, prim):
+        # Flatten the prim path into a safe filename
+        name    = prim.GetPath().pathString.lstrip("/").replace("/", "_")
+        texPath = os.path.join(self._tmpDir, f"{name}.png")
+
+        if HAS_PIL:
+            pixW, pixH = _renderTextToPng(prim, texPath)
+        else:
+            pixW, pixH = 256, 64    # fallback size; no texture
+            texPath    = ""
+
+        self._quads[prim.GetPath()] = _buildQuad(stage, prim, texPath, pixW, pixH)
+
+    # ── per-frame orient update ───────────────────────────────────────────────
+
+    def _updateOrients(self):
+        stage = self._api.stage
+        if not stage or not self._quads:
+            return
+
+        try:
+            gfCamera = self._api.currentGfCamera
+        except Exception:
+            return
+        if gfCamera is None:
+            return
+
+        # Camera world position = translation of the inverse view matrix
+        cameraPos = gfCamera.frustum.ComputeViewMatrix().GetInverse().ExtractTranslation()
+
+        worldUp = (Gf.Vec3d(0.0, 1.0, 0.0)
+                   if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.y
+                   else Gf.Vec3d(0.0, 0.0, 1.0))
+
+        time = self._api.frame
+
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            for primPath, mesh in self._quads.items():
+                prim = stage.GetPrimAtPath(primPath)
+                if not prim.IsValid():
+                    continue
+
+                worldPos = (UsdGeom.Xformable(prim)
+                            .ComputeLocalToWorldTransform(time)
+                            .ExtractTranslation())
+
+                quat = _cameraFacingQuat(worldPos, cameraPos, worldUp)
+                mesh.GetPrim().GetAttribute("xformOp:orient").Set(quat)
