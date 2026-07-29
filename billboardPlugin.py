@@ -15,6 +15,7 @@ Usage
 """
 
 import os
+import math
 import tempfile
 
 print("[BillboardPlugin] module imported")
@@ -237,10 +238,13 @@ def _worldUnitsPerPixel(gfCamera, distance, viewportHeight):
     if windowHeight <= 0.0:
         return None
     if gfCamera.projection == Gf.Camera.Perspective:
-        near = float(gfCamera.frustum.nearFar.GetMin())
-        if near <= 0.0 or distance <= 0.0:
+        verticalFov = float(gfCamera.GetFieldOfView(Gf.Camera.FOVVertical))
+        if verticalFov <= 0.0 or distance <= 0.0:
             return None
-        return windowHeight * distance / (near * viewportHeight)
+        visibleHeight = 2.0 * distance * math.tan(
+            math.radians(verticalFov) * 0.5
+        )
+        return visibleHeight / viewportHeight
     return windowHeight / viewportHeight
 
 
