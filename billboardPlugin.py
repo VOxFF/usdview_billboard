@@ -43,16 +43,21 @@ PIXELS_PER_UNIT = 4.0
 
 # ── text → PNG ────────────────────────────────────────────────────────────────
 
-def _attr(prim, name, default):
+def _attr(prim, name, default, time=None):
     a = prim.GetAttribute(name)
-    return a.Get() if (a and a.HasValue()) else default
+    if not (a and a.HasValue()):
+        return default
+    return a.Get(time) if time is not None else a.Get()
 
 
-def _renderTextToPng(prim, outPath):
+def _renderTextToPng(prim, outPath, time=None):
     """Render billboard:* attributes to a PNG.  Returns (pixW, pixH)."""
-    text      = _attr(prim, "billboard:text",              "")
+    text      = _attr(prim, "billboard:text",              "", time)
     fontName  = _attr(prim, "billboard:fontName",          "Arial")
     fontSize  = int(_attr(prim, "billboard:fontSize",      16))
+    resolutionScale = max(
+        1, int(_attr(prim, "billboard:resolutionScale", 1))
+    )
     textColor = _attr(prim, "billboard:textColor",         (1.0, 1.0, 1.0))
     showBg    = _attr(prim, "billboard:showBackground",    True)
     bgColor   = _attr(prim, "billboard:backgroundColor",   (0.0, 0.0, 0.0))
@@ -60,6 +65,9 @@ def _renderTextToPng(prim, outPath):
     showFrame = _attr(prim, "billboard:showFrame",         False)
     frmColor  = _attr(prim, "billboard:frameColor",        (1.0, 1.0, 1.0))
     frmWidth  = int(_attr(prim, "billboard:frameWidth",    1))
+    renderFontSize = fontSize * resolutionScale
+    renderPad = pad * resolutionScale
+    renderFrameWidth = frmWidth * resolutionScale
 
     def rgba(c, a=255):
         return tuple(int(v * 255) for v in c) + (a,)
@@ -73,7 +81,7 @@ def _renderTextToPng(prim, outPath):
         "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
     ):
         try:
-            font = ImageFont.truetype(candidate, fontSize)
+            font = ImageFont.truetype(candidate, renderFontSize)
             break
         except (IOError, OSError):
             pass
@@ -82,9 +90,12 @@ def _renderTextToPng(prim, outPath):
 
     # Measure text to size the canvas
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    bbox  = probe.textbbox((0, 0), text, font=font)
+    spacing = 2 * resolutionScale
+    bbox  = probe.multiline_textbbox(
+        (0, 0), text, font=font, spacing=spacing
+    )
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    w,  h  = tw + pad * 2, th + pad * 2
+    w,  h  = tw + renderPad * 2, th + renderPad * 2
 
     img  = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -92,11 +103,21 @@ def _renderTextToPng(prim, outPath):
     if showBg:
         draw.rectangle([0, 0, w - 1, h - 1], fill=rgba(bgColor))
     if showFrame:
-        draw.rectangle([0, 0, w - 1, h - 1], outline=rgba(frmColor), width=frmWidth)
+        draw.rectangle(
+            [0, 0, w - 1, h - 1],
+            outline=rgba(frmColor),
+            width=renderFrameWidth,
+        )
 
-    draw.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=rgba(textColor))
+    draw.multiline_text(
+        (renderPad - bbox[0], renderPad - bbox[1]),
+        text,
+        font=font,
+        fill=rgba(textColor),
+        spacing=spacing,
+    )
     img.save(outPath)
-    return w, h
+    return w / resolutionScale, h / resolutionScale
 
 
 # ── quad builder ──────────────────────────────────────────────────────────────
@@ -259,6 +280,8 @@ class BillboardPlugin(PluginContainer):
         self._api    = usdviewApi
         self._tmpDir = tempfile.mkdtemp(prefix="usd_billboard_")
         self._quads  = {}       # billboard SdfPath → quad SdfPath
+        self._textValues = {}   # billboard SdfPath → rendered text
+        self._textureRevision = 0
         self._timer  = None
         self._refreshCounter = 0
 
@@ -316,14 +339,18 @@ class BillboardPlugin(PluginContainer):
         for path in tuple(self._quads):
             if path not in livePaths:
                 del self._quads[path]
+                self._textValues.pop(path, None)
 
-    def _createBillboard(self, stage, prim):
+    def _createBillboard(self, stage, prim, time=None):
         # Flatten the prim path into a safe filename
         name    = prim.GetPath().pathString.lstrip("/").replace("/", "_")
-        texPath = os.path.join(self._tmpDir, f"{name}.png")
+        self._textureRevision += 1
+        texPath = os.path.join(
+            self._tmpDir, f"{name}_{self._textureRevision}.png"
+        )
 
         if HAS_PIL:
-            pixW, pixH = _renderTextToPng(prim, texPath)
+            pixW, pixH = _renderTextToPng(prim, texPath, time)
         else:
             pixW, pixH = 256, 64    # fallback size; no texture
             texPath    = ""
@@ -337,6 +364,9 @@ class BillboardPlugin(PluginContainer):
             stage, prim, texPath, pixW, pixH, pixelsPerUnit
         )
         self._quads[prim.GetPath()] = mesh.GetPath()
+        self._textValues[prim.GetPath()] = _attr(
+            prim, "billboard:text", "", time
+        )
 
     # ── per-frame orient update ───────────────────────────────────────────────
 
@@ -375,6 +405,12 @@ class BillboardPlugin(PluginContainer):
                 prim = stage.GetPrimAtPath(primPath)
                 if not prim.IsValid():
                     continue
+                text = _attr(prim, "billboard:text", "", time)
+                if text != self._textValues.get(primPath):
+                    stage.RemovePrim(primPath.AppendChild("_bb_quad"))
+                    stage.RemovePrim(primPath.AppendChild("_bb_mat"))
+                    self._createBillboard(stage, prim, time)
+                    meshPath = self._quads[primPath]
                 meshPrim = stage.GetPrimAtPath(meshPath)
                 if not meshPrim.IsValid():
                     continue
