@@ -31,7 +31,7 @@ except ImportError:
     HAS_PIL = False
     print("[BillboardPlugin] Pillow not found – quads will use a flat colour.")
 
-from pxr import Usd, UsdGeom, UsdShade, Sdf, Gf
+from pxr import Usd, UsdGeom, UsdShade, Sdf, Gf, Tf
 from pxr.Usdviewq.plugin import PluginContainer
 
 
@@ -100,7 +100,7 @@ def _renderTextToPng(prim, outPath):
 
 # ── quad builder ──────────────────────────────────────────────────────────────
 
-def _buildQuad(stage, parentPrim, texPath, pixW, pixH):
+def _buildQuad(stage, parentPrim, texPath, pixW, pixH, pixelsPerUnit):
     """Create _bb_quad mesh + _bb_mat material under parentPrim on the
     current edit target (call inside a Usd.EditContext targeting the session
     layer).
@@ -110,8 +110,8 @@ def _buildQuad(stage, parentPrim, texPath, pixW, pixH):
 
     Returns the UsdGeom.Mesh.
     """
-    hw = (pixW / PIXELS_PER_UNIT) * 0.5
-    hh = (pixH / PIXELS_PER_UNIT) * 0.5
+    hw = (pixW / pixelsPerUnit) * 0.5
+    hh = (pixH / pixelsPerUnit) * 0.5
 
     # ── mesh ──────────────────────────────────────────────────────────────────
     mesh = UsdGeom.Mesh.Define(
@@ -159,7 +159,7 @@ def _buildQuad(stage, parentPrim, texPath, pixW, pixH):
     # UsdUVTexture
     texSh = UsdShade.Shader.Define(stage, matRoot.AppendChild("DiffuseTex"))
     texSh.CreateIdAttr("UsdUVTexture")
-    texSh.CreateInput("file",             Sdf.ValueTypeNames.Asset).Set(texPath)
+    texSh.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(texPath))
     texSh.CreateInput("wrapS",            Sdf.ValueTypeNames.Token).Set("clamp")
     texSh.CreateInput("wrapT",            Sdf.ValueTypeNames.Token).Set("clamp")
     texSh.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("sRGB")
@@ -179,7 +179,7 @@ def _buildQuad(stage, parentPrim, texPath, pixW, pixH):
     texSh.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
         stSh.ConnectableAPI(), "result")
 
-    UsdShade.MaterialBindingAPI(mesh).Bind(mat)
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
     return mesh
 
 
@@ -207,8 +207,11 @@ def _cameraFacingQuat(billboardWorldPos, cameraWorldPos, worldUp):
     if abs(Gf.Dot(toCamera, up)) > 0.999:
         up = Gf.Vec3d(0.0, 1.0, 0.0) if up[2] > 0.5 else Gf.Vec3d(0.0, 0.0, 1.0)
 
-    right = Gf.Cross(toCamera, up).GetNormalized()
-    up    = Gf.Cross(right, toCamera).GetNormalized()   # reorthogonalise
+    # Keep a right-handed basis: right × up = toCamera. The previous cross
+    # order produced a reflection (determinant -1), which cannot be represented
+    # by the orientation quaternion and left quads nearly edge-on.
+    right = Gf.Cross(up, toCamera).GetNormalized()
+    up    = Gf.Cross(toCamera, right).GetNormalized()   # reorthogonalise
 
     m = Gf.Matrix4d(1.0)
     m.SetRow(0, Gf.Vec4d(right[0],    right[1],    right[2],    0.0))
@@ -235,6 +238,7 @@ class BillboardPlugin(PluginContainer):
         self._tmpDir = tempfile.mkdtemp(prefix="usd_billboard_")
         self._quads  = {}       # SdfPath → UsdGeom.Mesh
         self._timer  = None
+        self._refreshCounter = 0
 
     def configureView(self, plugRegistry, plugUIBuilder):
         # Connect to stage-replaced signal (signal name differs across versions)
@@ -244,8 +248,10 @@ class BillboardPlugin(PluginContainer):
                 sig.connect(self._onStageReplaced)
                 break
 
-        if self._api.stage:
-            self._onStageReplaced()
+        # Some usdview versions configure plugins before assigning the first
+        # stage and do not expose either stage-replaced signal above. Defer the
+        # initial scan until the Qt event loop has finished stage setup.
+        QtCore.QTimer.singleShot(0, self._onStageReplaced)
 
     # ── stage events ──────────────────────────────────────────────────────────
 
@@ -255,20 +261,38 @@ class BillboardPlugin(PluginContainer):
         if not stage:
             return
 
-        with Usd.EditContext(stage, stage.GetSessionLayer()):
-            for prim in stage.Traverse():
-                if prim.HasAttribute("billboard:text"):
-                    self._createBillboard(stage, prim)
+        self._syncBillboards(stage)
 
         print(f"[BillboardPlugin] {len(self._quads)} billboard(s) created.")
 
         if self._timer is None:
-            self._timer = QtCore.QTimer()
+            # PluginContainer instances are not guaranteed to be retained by
+            # usdview after setup. Parent the timer to the main window so Qt
+            # keeps dynamic billboard discovery alive for the whole session.
+            self._timer = QtCore.QTimer(self._api.qMainWindow)
+            self._api.qMainWindow._billboardPluginContainer = self
+            self._api.qMainWindow._billboardRefreshTimer = self._timer
             self._timer.setInterval(self.REFRESH_MS)
             self._timer.timeout.connect(self._updateOrients)
         self._timer.start()
 
     # ── quad creation ─────────────────────────────────────────────────────────
+
+    def _syncBillboards(self, stage):
+        """Create quads for billboard prims added after the stage was opened."""
+        livePaths = set()
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            for prim in stage.Traverse():
+                if not prim.HasAttribute("billboard:text"):
+                    continue
+                path = prim.GetPath()
+                livePaths.add(path)
+                if path not in self._quads:
+                    self._createBillboard(stage, prim)
+
+        for path in tuple(self._quads):
+            if path not in livePaths:
+                del self._quads[path]
 
     def _createBillboard(self, stage, prim):
         # Flatten the prim path into a safe filename
@@ -281,13 +305,29 @@ class BillboardPlugin(PluginContainer):
             pixW, pixH = 256, 64    # fallback size; no texture
             texPath    = ""
 
-        self._quads[prim.GetPath()] = _buildQuad(stage, prim, texPath, pixW, pixH)
+        pixelsPerUnit = float(
+            _attr(prim, "billboard:pixelsPerUnit", PIXELS_PER_UNIT)
+        )
+        if pixelsPerUnit <= 0.0:
+            pixelsPerUnit = PIXELS_PER_UNIT
+        self._quads[prim.GetPath()] = _buildQuad(
+            stage, prim, texPath, pixW, pixH, pixelsPerUnit
+        )
 
     # ── per-frame orient update ───────────────────────────────────────────────
 
     def _updateOrients(self):
         stage = self._api.stage
-        if not stage or not self._quads:
+        if not stage:
+            return
+
+        # Launch and other authoring plugins can add labeled prims without
+        # replacing the stage. Rescan twice per second so they get billboards
+        # without traversing the stage on every orientation update.
+        self._refreshCounter = (self._refreshCounter + 1) % 15
+        if self._refreshCounter == 0:
+            self._syncBillboards(stage)
+        if not self._quads:
             return
 
         try:
@@ -318,3 +358,6 @@ class BillboardPlugin(PluginContainer):
 
                 quat = _cameraFacingQuat(worldPos, cameraPos, worldUp)
                 mesh.GetPrim().GetAttribute("xformOp:orient").Set(quat)
+
+
+Tf.Type.Define(BillboardPlugin)

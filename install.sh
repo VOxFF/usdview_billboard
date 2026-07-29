@@ -31,10 +31,15 @@ cat > "$PLUGIN_DIR/plugInfo.json" <<'EOF'
     "Plugins": [
         {
             "Type": "python",
-            "Name": "BillboardPlugin",
+            "Name": "billboardPlugin",
             "Root": "..",
             "Info": {
-                "UsdviewPlugin": "billboardPlugin.BillboardPlugin"
+                "Types": {
+                    "billboardPlugin.BillboardPlugin": {
+                        "bases": ["pxr.Usdviewq.plugin.PluginContainer"],
+                        "displayName": "Camera-facing Billboards"
+                    }
+                }
             }
         }
     ]
