@@ -258,7 +258,7 @@ class BillboardPlugin(PluginContainer):
     def registerPlugins(self, plugRegistry, usdviewApi):
         self._api    = usdviewApi
         self._tmpDir = tempfile.mkdtemp(prefix="usd_billboard_")
-        self._quads  = {}       # SdfPath → UsdGeom.Mesh
+        self._quads  = {}       # billboard SdfPath → quad SdfPath
         self._timer  = None
         self._refreshCounter = 0
 
@@ -309,7 +309,8 @@ class BillboardPlugin(PluginContainer):
                     continue
                 path = prim.GetPath()
                 livePaths.add(path)
-                if path not in self._quads:
+                quadPath = self._quads.get(path)
+                if quadPath is None or not stage.GetPrimAtPath(quadPath).IsValid():
                     self._createBillboard(stage, prim)
 
         for path in tuple(self._quads):
@@ -332,9 +333,10 @@ class BillboardPlugin(PluginContainer):
         )
         if pixelsPerUnit <= 0.0:
             pixelsPerUnit = PIXELS_PER_UNIT
-        self._quads[prim.GetPath()] = _buildQuad(
+        mesh = _buildQuad(
             stage, prim, texPath, pixW, pixH, pixelsPerUnit
         )
+        self._quads[prim.GetPath()] = mesh.GetPath()
 
     # ── per-frame orient update ───────────────────────────────────────────────
 
@@ -369,9 +371,12 @@ class BillboardPlugin(PluginContainer):
         time = self._api.frame
 
         with Usd.EditContext(stage, stage.GetSessionLayer()):
-            for primPath, mesh in self._quads.items():
+            for primPath, meshPath in self._quads.items():
                 prim = stage.GetPrimAtPath(primPath)
                 if not prim.IsValid():
+                    continue
+                meshPrim = stage.GetPrimAtPath(meshPath)
+                if not meshPrim.IsValid():
                     continue
 
                 worldPos = (UsdGeom.Xformable(prim)
@@ -386,7 +391,7 @@ class BillboardPlugin(PluginContainer):
                     if screenAligned else worldUp
                 )
                 quat = _cameraFacingQuat(worldPos, cameraPos, alignmentUp)
-                mesh.GetPrim().GetAttribute("xformOp:orient").Set(quat)
+                meshPrim.GetAttribute("xformOp:orient").Set(quat)
 
                 constantSize = bool(
                     _attr(prim, "billboard:constantScreenSize", False)
@@ -408,9 +413,7 @@ class BillboardPlugin(PluginContainer):
                         )
                         if pixelsPerUnit > 0.0:
                             scale = pixelsPerUnit * worldPerPixel
-                mesh.GetPrim().GetAttribute("xformOp:scale").Set(
-                    Gf.Vec3f(scale)
-                )
+                meshPrim.GetAttribute("xformOp:scale").Set(Gf.Vec3f(scale))
 
 
 Tf.Type.Define(BillboardPlugin)
