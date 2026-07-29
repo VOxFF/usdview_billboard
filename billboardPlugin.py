@@ -138,10 +138,13 @@ def _buildQuad(stage, parentPrim, texPath, pixW, pixH, pixelsPerUnit):
         Gf.Vec2f(1.0, 1.0), Gf.Vec2f(0.0, 1.0),
     ])
 
-    # Orient xform op – updated each frame to face the camera
+    # Orient and scale ops – updated each frame for camera-facing and optional
+    # constant-screen-size behavior.
+    scaleOp = mesh.AddScaleOp()
+    scaleOp.Set(Gf.Vec3f(1.0))
     orientOp = mesh.AddOrientOp()
     orientOp.Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
-    mesh.SetXformOpOrder([orientOp])
+    mesh.SetXformOpOrder([scaleOp, orientOp])
 
     # ── material ──────────────────────────────────────────────────────────────
     matRoot = parentPrim.GetPath().AppendChild("_bb_mat")
@@ -224,6 +227,21 @@ def _cameraFacingQuat(billboardWorldPos, cameraWorldPos, worldUp):
         float(dq.GetReal()),
         Gf.Vec3f(float(imag[0]), float(imag[1]), float(imag[2])),
     )
+
+
+def _worldUnitsPerPixel(gfCamera, distance, viewportHeight):
+    """Return world-space height represented by one viewport pixel."""
+    if viewportHeight <= 0:
+        return None
+    windowHeight = abs(float(gfCamera.frustum.window.GetSize()[1]))
+    if windowHeight <= 0.0:
+        return None
+    if gfCamera.projection == Gf.Camera.Perspective:
+        near = float(gfCamera.frustum.nearFar.GetMin())
+        if near <= 0.0 or distance <= 0.0:
+            return None
+        return windowHeight * distance / (near * viewportHeight)
+    return windowHeight / viewportHeight
 
 
 # ── plugin ────────────────────────────────────────────────────────────────────
@@ -356,8 +374,39 @@ class BillboardPlugin(PluginContainer):
                             .ComputeLocalToWorldTransform(time)
                             .ExtractTranslation())
 
-                quat = _cameraFacingQuat(worldPos, cameraPos, worldUp)
+                screenAligned = bool(
+                    _attr(prim, "billboard:screenAligned", False)
+                )
+                alignmentUp = (
+                    gfCamera.frustum.ComputeUpVector()
+                    if screenAligned else worldUp
+                )
+                quat = _cameraFacingQuat(worldPos, cameraPos, alignmentUp)
                 mesh.GetPrim().GetAttribute("xformOp:orient").Set(quat)
+
+                constantSize = bool(
+                    _attr(prim, "billboard:constantScreenSize", False)
+                )
+                scale = 1.0
+                if constantSize:
+                    viewportHeight = self._api.viewportSize[1]
+                    distance = (Gf.Vec3d(cameraPos) - worldPos).GetLength()
+                    worldPerPixel = _worldUnitsPerPixel(
+                        gfCamera, distance, viewportHeight
+                    )
+                    if worldPerPixel is not None:
+                        pixelsPerUnit = float(
+                            _attr(
+                                prim,
+                                "billboard:pixelsPerUnit",
+                                PIXELS_PER_UNIT,
+                            )
+                        )
+                        if pixelsPerUnit > 0.0:
+                            scale = pixelsPerUnit * worldPerPixel
+                mesh.GetPrim().GetAttribute("xformOp:scale").Set(
+                    Gf.Vec3f(scale)
+                )
 
 
 Tf.Type.Define(BillboardPlugin)
